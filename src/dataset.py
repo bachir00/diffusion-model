@@ -11,11 +11,12 @@ def denormalize(x):
 
 
 class CatDataset(Dataset):
-    def __init__(self, data_dir, image_size=64, augment=False):
+    def __init__(self, data_dir, image_size=64, augment=False, captions_dir=None):
         files = [os.path.join(data_dir, f) for f in os.listdir(data_dir) if f.lower().endswith(('png','jpg','jpeg'))]
         self.files = sorted(files)
         self.image_size = image_size
         self.augment = augment
+        self.captions_dir = captions_dir
         self.transform = self._build_transform()
 
     def _build_transform(self):
@@ -31,4 +32,22 @@ class CatDataset(Dataset):
     def __getitem__(self, idx):
         path = self.files[idx]
         img = Image.open(path).convert('RGB')
-        return self.transform(img)
+        img_tensor = self.transform(img)
+        
+        # Load caption if available
+        caption = ""
+        if self.captions_dir:
+            # Get caption filename (same as image but with .txt extension)
+            img_filename = os.path.basename(path)
+            caption_filename = os.path.splitext(img_filename)[0] + '.txt'
+            caption_path = os.path.join(self.captions_dir, caption_filename)
+            
+            if os.path.exists(caption_path):
+                try:
+                    with open(caption_path, 'r', encoding='utf-8') as f:
+                        caption = f.read().strip()
+                except Exception as e:
+                    print(f"Warning: Could not read caption {caption_path}: {e}")
+                    caption = ""
+        
+        return img_tensor, caption

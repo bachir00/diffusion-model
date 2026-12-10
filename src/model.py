@@ -325,6 +325,56 @@ class MultiHeadAttentionBlock(nn.Module):
         return x + out
 
 
+class CrossAttentionBlock(nn.Module):
+    """Cross-attention pour conditionnement texte (text-to-image)"""
+    def __init__(self, ch, context_dim, num_heads=8):
+        super().__init__()
+        assert ch % num_heads == 0, f"channels {ch} must be divisible by num_heads {num_heads}"
+        
+        self.num_heads = num_heads
+        self.head_dim = ch // num_heads
+        self.scale = self.head_dim ** -0.5
+        
+        self.norm = nn.GroupNorm(8, ch)
+        self.norm_context = nn.LayerNorm(context_dim)
+        
+        # Q from image, K and V from text
+        self.q = nn.Conv2d(ch, ch, 1)
+        self.k = nn.Linear(context_dim, ch)
+        self.v = nn.Linear(context_dim, ch)
+        self.proj = nn.Conv2d(ch, ch, 1)
+
+    def forward(self, x, context):
+        """
+        x: image features [b, c, h, w]
+        context: text embeddings [b, seq_len, context_dim]
+        """
+        b, c, h, w = x.shape
+        x_norm = self.norm(x)
+        context_norm = self.norm_context(context)
+        
+        # Query from image
+        q = self.q(x_norm).reshape(b, c, h * w)  # b, c, hw
+        q = q.reshape(b, self.num_heads, self.head_dim, h * w).permute(0, 1, 3, 2)  # b, heads, hw, head_dim
+        
+        # Key and Value from text
+        k = self.k(context_norm)  # b, seq_len, c
+        v = self.v(context_norm)  # b, seq_len, c
+        k = k.reshape(b, -1, self.num_heads, self.head_dim).permute(0, 2, 1, 3)  # b, heads, seq_len, head_dim
+        v = v.reshape(b, -1, self.num_heads, self.head_dim).permute(0, 2, 1, 3)  # b, heads, seq_len, head_dim
+        
+        # Cross-attention: image queries attend to text keys
+        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # b, heads, hw, seq_len
+        attn = torch.softmax(attn, dim=-1)
+        
+        # Apply attention to text values
+        out = torch.matmul(attn, v)  # b, heads, hw, head_dim
+        out = out.permute(0, 1, 3, 2).reshape(b, c, h, w)
+        
+        out = self.proj(out)
+        return x + out
+
+
 class UNet(nn.Module):
     def __init__(
         self,
@@ -338,6 +388,8 @@ class UNet(nn.Module):
         image_size=64,
         num_heads=1,  # Nouveau paramètre
         use_scale_shift_norm=False,  # Nouveau paramètre
+        context_dim=512,  # Dimension des embeddings texte (CLIP: 512)
+        use_text_conditioning=True,  # Active le conditionnement texte
     ):
         super().__init__()
         self.model_channels = model_channels
@@ -346,6 +398,8 @@ class UNet(nn.Module):
         self.image_size = image_size
         self.num_heads = num_heads
         self.use_scale_shift_norm = use_scale_shift_norm
+        self.context_dim = context_dim
+        self.use_text_conditioning = use_text_conditioning
 
         # Time embedding
         time_dim = model_channels * 4
@@ -381,6 +435,10 @@ class UNet(nn.Module):
                     self.down.append(MultiHeadAttentionBlock(ch, num_heads=num_heads))
                 else:
                     self.down.append(AttentionBlock(ch))
+                
+                # Add cross-attention for text conditioning
+                if use_text_conditioning:
+                    self.down.append(CrossAttentionBlock(ch, context_dim, num_heads=num_heads))
             
             # Downsample (except last level)
             if i != len(channel_mult) - 1:
@@ -397,6 +455,11 @@ class UNet(nn.Module):
             self.mid_attn = MultiHeadAttentionBlock(ch, num_heads=num_heads)
         else:
             self.mid_attn = AttentionBlock(ch)
+        
+        # Add cross-attention in middle for text conditioning
+        if use_text_conditioning:
+            self.mid_cross_attn = CrossAttentionBlock(ch, context_dim, num_heads=num_heads)
+        
         self.mid2 = ResidualBlock(
             ch, ch, 
             temb_dim=time_dim, 
@@ -430,16 +493,21 @@ class UNet(nn.Module):
                     self.up.append(MultiHeadAttentionBlock(ch, num_heads=num_heads))
                 else:
                     self.up.append(AttentionBlock(ch))
+                
+                # Add cross-attention for text conditioning
+                if use_text_conditioning:
+                    self.up.append(CrossAttentionBlock(ch, context_dim, num_heads=num_heads))
 
         # Output layers
         self.norm_out = nn.GroupNorm(8, ch)
         self.act = SiLU()
         self.conv_out = nn.Conv2d(ch, out_channels, 3, padding=1)
 
-    def forward(self, x, timesteps):
+    def forward(self, x, timesteps, context=None):
         """
         x: [b, c, h, w] values in [-1,1]
         timesteps: tensor shape (b,) dtype long
+        context: [b, seq_len, context_dim] text embeddings (optionnel)
         """
         # Time embedding
         temb = timestep_embedding(timesteps, self.model_channels).to(x.device)
@@ -458,6 +526,9 @@ class UNet(nn.Module):
             elif isinstance(layer, (AttentionBlock, MultiHeadAttentionBlock)):
                 h = layer(h)
                 # Ne pas ajouter aux skip connections après attention
+            elif isinstance(layer, CrossAttentionBlock):
+                h = layer(h, context) if context is not None else h
+                # Ne pas ajouter aux skip connections après cross-attention
             else:  # Conv downsample
                 h = layer(h)
                 # Ne pas ajouter aux skip connections ici
@@ -465,6 +536,8 @@ class UNet(nn.Module):
         # Middle
         h = self.mid1(h, temb)
         h = self.mid_attn(h)
+        if self.use_text_conditioning and context is not None:
+            h = self.mid_cross_attn(h, context)
         h = self.mid2(h, temb)
 
         # Upsampling
@@ -477,6 +550,8 @@ class UNet(nn.Module):
                 h = layer(h, temb)
             elif isinstance(layer, (AttentionBlock, MultiHeadAttentionBlock)):
                 h = layer(h)
+            elif isinstance(layer, CrossAttentionBlock):
+                h = layer(h, context) if context is not None else h
 
         # Output
         h = self.norm_out(h)

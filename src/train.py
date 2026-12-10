@@ -1,151 +1,3 @@
-# import os
-# import logging
-# import torch
-# from torch.utils.data import DataLoader
-# from tqdm import tqdm
-
-# from config import DiffusionConfig
-# from model import UNet
-# from diffusion import DDPM
-# from dataset import CatDataset, denormalize
-# from util import EMA, save_image_grid
-
-# # Setup logging with UTF-8 encoding
-# import sys
-
-# # Configure file handler with UTF-8 encoding
-# file_handler = logging.FileHandler('training.log', encoding='utf-8')
-# file_handler.setLevel(logging.INFO)
-# file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
-
-# # Configure console handler with UTF-8 encoding
-# console_handler = logging.StreamHandler(sys.stdout)
-# console_handler.setLevel(logging.INFO)
-# console_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
-
-# # Setup logger
-# logger = logging.getLogger(__name__)
-# logger.setLevel(logging.INFO)
-# logger.addHandler(file_handler)
-# logger.addHandler(console_handler)
-
-# def create_directories(config):
-#     os.makedirs(config.checkpoint_dir, exist_ok=True)
-#     os.makedirs(config.sample_dir, exist_ok=True)
-
-# def save_samples(ddpm, unet, ema, config, epoch, device):
-#     logger.info(f"[SAMPLING] Génération d'échantillons pour l'epoch {epoch}...")
-#     ddpm.eval()
-#     if ema is not None:
-#         ema.apply_shadow()
-#     with torch.no_grad():
-#         samples = ddpm.sample(batch_size=config.num_samples, channels=config.in_channels, image_size=config.image_size, device=device)
-#     samples = denormalize(samples.cpu())
-#     save_image_grid(samples, os.path.join(config.sample_dir, f'samples_epoch_{epoch:04d}.png'), nrow=4)
-#     logger.info(f"[SUCCESS] Échantillons sauvegardés: {os.path.join(config.sample_dir, f'samples_epoch_{epoch:04d}.png')}")
-#     if ema is not None:
-#         ema.restore()
-#     ddpm.train()
-
-# def train(resume_from_checkpoint=None):
-#     config = DiffusionConfig()
-#     device = torch.device(config.device if torch.cuda.is_available() else 'cpu')
-#     logger.info(f"[DEVICE] {device}")
-#     create_directories(config)
-
-#     dataset = CatDataset(config.data_dir, image_size=config.image_size, augment=True)
-#     dataloader = DataLoader(dataset, batch_size=config.batch_size, shuffle=True, num_workers=config.num_workers, pin_memory=True if device.type=='cuda' else False)
-#     logger.info(f"[DATASET] Loaded {len(dataset)} images")
-
-#     unet = UNet(in_channels=config.in_channels, out_channels=config.out_channels, model_channels=config.model_channels, num_res_blocks=config.num_res_blocks, attention_resolutions=config.attention_resolutions, channel_mult=config.channel_mult, dropout=config.dropout, image_size=config.image_size).to(device)
-#     num_params = sum(p.numel() for p in unet.parameters() if p.requires_grad)
-#     logger.info(f"[MODEL] UNet parameters: {num_params:,}")
-
-#     ddpm = DDPM(model=unet, timesteps=config.timesteps, beta_schedule=config.beta_schedule, beta_start=config.beta_start, beta_end=config.beta_end, device=device).to(device)
-
-#     # optimizer on UNet only
-#     optimizer = torch.optim.AdamW(unet.parameters(), lr=config.learning_rate)
-
-#     # warmup helper
-#     def get_lr(step, warmup_steps=500):
-#         if step < warmup_steps:
-#             return float(step) / float(max(1, warmup_steps))
-#         return 1.0
-
-#     ema = EMA(unet, decay=config.ema_decay)
-
-#     start_epoch = 0
-#     global_step = 0
-#     losses_epoch = []
-
-#     if resume_from_checkpoint:
-#         ckpt = torch.load(resume_from_checkpoint, map_location=device, weights_only=False)
-#         unet.load_state_dict(ckpt['unet_state_dict'])
-#         optimizer.load_state_dict(ckpt['optimizer_state_dict'])
-#         start_epoch = ckpt.get('epoch', 0)
-#         if 'ema_shadow' in ckpt:
-#             ema.shadow = ckpt['ema_shadow']
-#         logger.info(f"[RESUME] Loaded checkpoint from epoch {start_epoch}: {resume_from_checkpoint}")
-
-#     for epoch in range(start_epoch, config.num_epochs):
-#         unet.train()
-#         epoch_loss = 0.0
-#         pbar = tqdm(dataloader, desc=f"Epoch {epoch+1}/{config.num_epochs}")
-#         for batch_idx, images in enumerate(pbar):
-#             images = images.to(device)
-#             loss = ddpm(images)
-#             optimizer.zero_grad()
-#             loss.backward()
-#             # clip gradients on UNet
-#             torch.nn.utils.clip_grad_norm_(unet.parameters(), 5.0)
-#             # lr warmup
-#             lr_mult = get_lr(global_step, warmup_steps=500)
-#             for g in optimizer.param_groups:
-#                 g['lr'] = config.learning_rate * lr_mult
-#             optimizer.step()
-
-#             # update EMA
-#             ema.update()
-
-#             batch_loss = loss.item()
-#             epoch_loss += batch_loss
-#             global_step += 1
-#             pbar.set_postfix({'loss': f'{batch_loss:.4f}', 'avg_loss': f'{(epoch_loss/(batch_idx+1)):.4f}'})
-
-#         avg_epoch_loss = epoch_loss / len(dataloader)
-#         logger.info(f"[EPOCH {epoch+1}/{config.num_epochs}] Average loss: {avg_epoch_loss:.4f}")
-
-#         # save epoch loss history
-#         losses_epoch.append(avg_epoch_loss)
-
-#         # sampling
-#         if (epoch + 1) % config.sample_every_n_epochs == 0:
-#             save_samples(ddpm, unet, ema, config, epoch+1, device)
-
-#         # checkpoint
-#         if (epoch + 1) % config.save_checkpoint_every == 0:
-#             ckpt = {
-#                 'epoch': epoch + 1,
-#                 'unet_state_dict': unet.state_dict(),
-#                 'optimizer_state_dict': optimizer.state_dict(),
-#                 'loss': avg_epoch_loss,
-#                 'ema_shadow': ema.shadow,
-#                 'config': config
-#             }
-#             path = os.path.join(config.checkpoint_dir, f'checkpoint_epoch_{epoch+1:04d}.pt')
-#             torch.save(ckpt, path)
-#             logger.info(f"[CHECKPOINT] Saved: {path}")
-
-#     # final save
-#     final_path = os.path.join(config.checkpoint_dir, 'final_unet.pt')
-#     torch.save({'unet_state_dict': unet.state_dict(), 'ema_shadow': ema.shadow, 'config': config}, final_path)
-#     logger.info(f"[COMPLETE] Final model saved: {final_path}")
-
-#     # final samples
-#     save_samples(ddpm, unet, ema, config, 'final', device)
-
-# if __name__ == '__main__':
-#     train()
 
 import os
 import logging
@@ -155,6 +7,7 @@ from torch.amp import autocast, GradScaler  # ✅ CORRECTION: Nouveau import
 import torch.backends.cudnn as cudnn
 from tqdm import tqdm
 import time
+from transformers import CLIPTokenizer, CLIPTextModel
 
 from config import DiffusionConfig
 from model import UNet
@@ -185,16 +38,33 @@ def create_directories(config):
     os.makedirs(config.checkpoint_dir, exist_ok=True)
     os.makedirs(config.sample_dir, exist_ok=True)
 
-def save_samples(ddpm, unet, ema, config, epoch, device):
+def save_samples(ddpm, unet, ema, config, epoch, device, text_encoder=None, tokenizer=None):
     logger.info(f"[SAMPLING] Génération d'échantillons pour l'epoch {epoch}...")
     ddpm.eval()
     if ema is not None:
         ema.apply_shadow()
+    
+    # Prepare text context if available
+    context = None
+    if text_encoder is not None and tokenizer is not None:
+        # Use sample prompts for generation
+        sample_prompts = getattr(config, 'sample_prompts', [
+            "a cute cat", "a fluffy kitten", "a cat sleeping", "a cat playing"
+        ])
+        # Repeat prompts to match num_samples
+        prompts = [sample_prompts[i % len(sample_prompts)] for i in range(config.num_samples)]
+        
+        with torch.no_grad():
+            text_inputs = tokenizer(prompts, padding="max_length", max_length=77, truncation=True, return_tensors="pt")
+            text_inputs = {k: v.to(device) for k, v in text_inputs.items()}
+            text_embeddings = text_encoder(**text_inputs).last_hidden_state
+            context = text_embeddings
+    
     with torch.no_grad():
         # Use FP32 for sampling to ensure quality
         with autocast(device_type='cuda', enabled=False):  # ✅ CORRECTION
             samples = ddpm.sample(batch_size=config.num_samples, channels=config.in_channels, 
-                                image_size=config.image_size, device=device)
+                                image_size=config.image_size, device=device, context=context)
     samples = denormalize(samples.cpu())
     save_image_grid(samples, os.path.join(config.sample_dir, f'samples_epoch_{epoch:04d}.png'), nrow=4)
     logger.info(f"[SUCCESS] Échantillons sauvegardés: {os.path.join(config.sample_dir, f'samples_epoch_{epoch:04d}.png')}")
@@ -224,8 +94,9 @@ def train(resume_from_checkpoint=None):
     
     create_directories(config)
 
-    # Dataset with augmentation
-    dataset = CatDataset(config.data_dir, image_size=config.image_size, augment=True)
+    # Dataset with augmentation and captions
+    captions_dir = getattr(config, 'data_captions_dir', None)
+    dataset = CatDataset(config.data_dir, image_size=config.image_size, augment=True, captions_dir=captions_dir)
     dataloader = DataLoader(
         dataset, 
         batch_size=config.batch_size, 
@@ -235,6 +106,23 @@ def train(resume_from_checkpoint=None):
         persistent_workers=True if config.num_workers > 0 else False  # Faster dataloader
     )
     logger.info(f"[DATASET] Loaded {len(dataset)} images")
+    if captions_dir:
+        logger.info(f"[DATASET] Captions loaded from: {captions_dir}")
+    
+    # Load CLIP text encoder for text conditioning
+    use_text_conditioning = getattr(config, 'use_text_conditioning', True)
+    text_encoder = None
+    tokenizer = None
+    
+    if use_text_conditioning:
+        clip_model_name = getattr(config, 'clip_model_name', 'openai/clip-vit-base-patch32')
+        logger.info(f"[TEXT ENCODER] Loading CLIP model: {clip_model_name}")
+        tokenizer = CLIPTokenizer.from_pretrained(clip_model_name)
+        text_encoder = CLIPTextModel.from_pretrained(clip_model_name).to(device)
+        text_encoder.eval()  # Freeze text encoder
+        for param in text_encoder.parameters():
+            param.requires_grad = False
+        logger.info("[TEXT ENCODER] CLIP text encoder loaded and frozen")
 
     # Build UNet model
     unet_kwargs = {
@@ -253,6 +141,12 @@ def train(resume_from_checkpoint=None):
         unet_kwargs['num_heads'] = config.num_heads
     if hasattr(config, 'use_scale_shift_norm'):
         unet_kwargs['use_scale_shift_norm'] = config.use_scale_shift_norm
+    
+    # Add text conditioning parameters
+    if use_text_conditioning:
+        unet_kwargs['context_dim'] = getattr(config, 'context_dim', 512)  # CLIP default: 512
+        unet_kwargs['use_text_conditioning'] = True
+        logger.info(f"[MODEL] Text conditioning enabled with context_dim={unet_kwargs['context_dim']}")
     
     unet = UNet(**unet_kwargs).to(device)
     num_params = sum(p.numel() for p in unet.parameters() if p.requires_grad)
@@ -328,12 +222,36 @@ def train(resume_from_checkpoint=None):
         
         pbar = tqdm(dataloader, desc=f"Epoch {epoch+1}/{config.num_epochs}")
         
-        for batch_idx, images in enumerate(pbar):
+        for batch_idx, batch_data in enumerate(pbar):
+            # Unpack batch (images, captions)
+            if isinstance(batch_data, (list, tuple)) and len(batch_data) == 2:
+                images, captions = batch_data
+            else:
+                images = batch_data
+                captions = [""] * images.shape[0]
+            
             images = images.to(device, non_blocking=True)
+            
+            # Encode text if text conditioning is enabled
+            context = None
+            if use_text_conditioning and text_encoder is not None and tokenizer is not None:
+                with torch.no_grad():
+                    # Tokenize captions
+                    text_inputs = tokenizer(
+                        list(captions), 
+                        padding="max_length", 
+                        max_length=77, 
+                        truncation=True, 
+                        return_tensors="pt"
+                    )
+                    text_inputs = {k: v.to(device) for k, v in text_inputs.items()}
+                    # Get text embeddings from CLIP
+                    text_embeddings = text_encoder(**text_inputs).last_hidden_state
+                    context = text_embeddings
             
             # Mixed precision forward pass - ✅ CORRECTION: device_type au lieu de enabled
             with autocast(device_type='cuda', enabled=use_fp16):
-                loss = ddpm(images)
+                loss = ddpm(images, context=context)
                 # Normalize loss for gradient accumulation
                 loss = loss / gradient_accumulation_steps
             
@@ -421,8 +339,8 @@ def train(resume_from_checkpoint=None):
 
         # Sampling
         if (epoch + 1) % config.sample_every_n_epochs == 0:
-            save_samples(ddpm, unet, ema, config, epoch+1, device)
-
+            save_samples(ddpm, unet, ema, config, epoch+1, device, text_encoder, tokenizer)
+   
         # Checkpoint
         if (epoch + 1) % config.save_checkpoint_every == 0:
             ckpt = {
@@ -452,7 +370,7 @@ def train(resume_from_checkpoint=None):
     logger.info(f"[COMPLETE] Best loss achieved: {best_loss:.4f}")
 
     # Final samples with EMA
-    save_samples(ddpm, unet, ema, config, 'final', device)
+    save_samples(ddpm, unet, ema, config, 'final', device, text_encoder, tokenizer)
     
     logger.info("="*80)
     logger.info("[FINISHED] Training complete!")
@@ -460,5 +378,5 @@ def train(resume_from_checkpoint=None):
 
 if __name__ == '__main__':
     # Pour reprendre l'entraînement, décommentez et spécifiez le chemin:
-    train(resume_from_checkpoint='checkpoints128_pro/checkpoint_epoch_0233.pt')
-    # train()
+    # train(resume_from_checkpoint='checkpoints_text/checkpoint_epoch_0153.pt')
+    train()

@@ -1,0 +1,14 @@
+# Requirements pour le modèle de diffusion avec conditionnement texte
+
+# Core dependencies (déjà installées)
+torch>=2.0.0
+torchvision>=0.15.0
+Pillow>=9.0.0
+numpy>=1.21.0
+tqdm>=4.62.0
+
+# Nouvelle dépendance pour le conditionnement texte
+transformers>=4.30.0
+
+# Optional (pour une meilleure performance)
+accelerate>=0.20.0

@@ -6,7 +6,7 @@ import os
 import glob
 from train import train
 
-def find_latest_checkpoint(checkpoint_dir="checkpoints"):
+def find_latest_checkpoint(checkpoint_dir="checkpoints_text"):
     """Trouve le dernier checkpoint disponible"""
     checkpoints = glob.glob(os.path.join(checkpoint_dir, "checkpoint_epoch_*.pt"))
     

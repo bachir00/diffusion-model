@@ -42,12 +42,13 @@ class DDPM(nn.Module):
         sqrt_one_minus = self.sqrt_one_minus_alphas_cumprod[t].view(-1, 1, 1, 1)
         return sqrt_alpha * x_start + sqrt_one_minus * noise
 
-    def p_mean_variance(self, x_t, t):
+    def p_mean_variance(self, x_t, t, context=None):
         """
         Return model_mean, posterior_variance, x0_pred
         t: tensor shape (b,)
+        context: text embeddings [b, seq_len, context_dim] (optionnel)
         """
-        pred_noise = self.model(x_t, t)
+        pred_noise = self.model(x_t, t, context=context)
         # predict x0
         sqrt_recip = self.sqrt_recip_alphas_cumprod[t].view(-1, 1, 1, 1)
         sqrt_recipm1 = self.sqrt_recipm1_alphas_cumprod[t].view(-1, 1, 1, 1)
@@ -64,25 +65,30 @@ class DDPM(nn.Module):
         posterior_variance = self.posterior_variance[t].view(-1, 1, 1, 1)
         return model_mean, posterior_variance, x0_pred
 
-    def forward(self, x_start):
+    def forward(self, x_start, context=None):
         """
         Compute training loss (MSE on predicted noise)
         x_start expected in [-1,1]
+        context: text embeddings [b, seq_len, context_dim] (optionnel)
         """
         b = x_start.shape[0]
         t = torch.randint(0, self.timesteps, (b,), device=x_start.device).long()
         noise = torch.randn_like(x_start)
         x_noisy = self.q_sample(x_start, t, noise=noise)
-        pred_noise = self.model(x_noisy, t)
+        pred_noise = self.model(x_noisy, t, context=context)
         return F.mse_loss(pred_noise, noise)
 
     @torch.no_grad()
-    def sample(self, batch_size=16, channels=3, image_size=64, device=None):
+    def sample(self, batch_size=16, channels=3, image_size=64, device=None, context=None):
+        """
+        Generate samples from noise
+        context: text embeddings [b, seq_len, context_dim] (optionnel)
+        """
         device = device or self.device
         x = torch.randn(batch_size, channels, image_size, image_size, device=device)
         for t_int in reversed(range(0, self.timesteps)):
             t = torch.full((batch_size,), t_int, device=device, dtype=torch.long)
-            model_mean, model_var, _ = self.p_mean_variance(x, t)
+            model_mean, model_var, _ = self.p_mean_variance(x, t, context=context)
             if t_int > 0:
                 noise = torch.randn_like(x)
                 x = model_mean + torch.sqrt(model_var) * noise
